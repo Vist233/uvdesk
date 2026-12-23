@@ -53,7 +53,7 @@ def test_the_whole_way(client, browser):
     page.locator("td .name", has_text="httpcore").click()
     expect(page.locator("dialog")).to_contain_text("httpx → httpcore")
     page.locator("dialog").get_by_role("button", name="Close").click()
-    assert page.locator("#map div").count() > 5
+    expect(page.locator("#map div").nth(5)).to_be_visible()
     shot(page, "project")
 
     page.get_by_role("button", name="Disk space").click()
