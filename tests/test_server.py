@@ -1,3 +1,4 @@
+import json
 from urllib.parse import quote
 
 
@@ -82,5 +83,5 @@ def test_folders_are_remembered(client, tmp_path):
     more = tmp_path / "more"
     more.mkdir()
     assert client.call("add-folder", {"folder": str(more)})[1][-1] == str(more.resolve())
-    assert str(more.resolve()) in (tmp_path / "config" / "config.json").read_text()
+    assert str(more.resolve()) in json.loads((tmp_path / "config" / "config.json").read_text())["folders"]
     assert client.call("add-folder", {"folder": str(tmp_path / "none")})[0] == 400
