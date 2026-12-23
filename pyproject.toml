@@ -1,0 +1,34 @@
+[project]
+name = "uvdesk"
+version = "0.1.0"
+description = "A desktop-style interface for uv: projects, packages, tools, Pythons and disk space in one window"
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.11"
+dependencies = []
+keywords = ["uv", "gui", "python", "packages", "virtualenv", "venv"]
+classifiers = [
+    "Environment :: Web Environment",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Build Tools",
+]
+
+[project.urls]
+Homepage = "https://github.com/Vist233/uvdesk"
+
+[project.scripts]
+uvdesk = "uvdesk.__main__:main"
+
+[dependency-groups]
+dev = ["pytest>=8", "playwright>=1.50"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/uvdesk"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

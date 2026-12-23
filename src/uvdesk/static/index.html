@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>uvdesk</title>
+<link rel="icon" href="icon.svg">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<aside>
+  <header><img src="icon.svg" alt=""><b>uvdesk</b><span id="uv-version"></span></header>
+  <nav id="nav"></nav>
+  <div class="side-title"><span id="projects-title"></span><button id="folders" class="plain"></button></div>
+  <input id="filter" type="search" autocomplete="off">
+  <div id="projects"></div>
+  <footer><button id="language" class="plain"></button><button id="theme" class="plain"></button></footer>
+</aside>
+<main id="main"></main>
+<section id="console" hidden>
+  <header><span id="console-state"></span><code id="console-command"></code><span class="space"></span>
+    <button id="console-undo" hidden></button><button id="console-stop" hidden></button><button id="console-close" class="plain" aria-label="Close">✕</button></header>
+  <pre id="console-output"></pre>
+</section>
+<dialog id="dialog"></dialog>
+<div id="tip" hidden></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>
