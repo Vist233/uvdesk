@@ -237,7 +237,7 @@ def test_fits_a_narrow_window(client, page):
         if name:
             page.get_by_role("button", name=name).click()
             page.locator("h1", has_text=name).wait_for()
-        assert page.evaluate("[document.documentElement, document.querySelector('main')].every((e) => e.scrollWidth <= e.clientWidth)"), name
+        page.wait_for_function("[document.documentElement, document.querySelector('main')].every((e) => e.scrollWidth <= e.clientWidth)", timeout=10_000)  # the map is drawn again a moment later
 
 
 def test_says_so_when_uvdesk_was_stopped(client, browser, tmp_path):

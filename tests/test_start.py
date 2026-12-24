@@ -25,6 +25,8 @@ def address(running):
 
 
 def end(running):
+    if os.name == "nt":  # there uvx does not pass the end on to uvdesk
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(running.pid)], capture_output=True)
     running.terminate()  # not kill: uvx has to pass it on
     running.communicate(timeout=30)
 
