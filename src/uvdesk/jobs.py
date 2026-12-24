@@ -8,7 +8,8 @@ import subprocess
 import threading
 from pathlib import Path
 
-FILES = ("pyproject.toml", "uv.lock", ".python-version")
+from . import scan
+
 QUERY_TIMEOUT = 180
 
 
@@ -40,7 +41,16 @@ def query(arguments, cwd=None):
 
 
 def snapshot(project):
-    return {name: (Path(project) / name).read_bytes() if (Path(project) / name).is_file() else None for name in FILES}
+    files = Path(project) / "pyproject.toml", scan.home(project) / "uv.lock", Path(project) / ".python-version"
+    return {file: file.read_bytes() if file.is_file() else None for file in files}
+
+
+def restore(files):
+    for file, content in files.items():
+        if content is None:
+            file.unlink(missing_ok=True)
+        else:
+            file.write_bytes(content)
 
 
 class Job:
@@ -51,8 +61,10 @@ class Job:
         self.arguments = arguments
         self.output = ""
         self.code = None
+        self.home = str(scan.home(project)) if project else None
         self.before = snapshot(project) if project else None
         self.after = None
+        self.unlock = None
         self.undone = False
         self.process = None
 
@@ -67,9 +79,11 @@ class Job:
         except (OSError, UvMissing) as error:
             self.output += f"{error}\n"
             code = 127
+        if self.unlock:
+            self.unlock.unlink(missing_ok=True)
         if self.project:
             self.after = snapshot(self.project)
-        self.code = code
+        return code
 
     def can_undo(self):
         return bool(self.project and self.code is not None and not self.undone and self.after != self.before)
@@ -83,14 +97,42 @@ class Jobs:
     def __init__(self):
         self.numbers = itertools.count(1)
         self.jobs = {}
+        self.lock = threading.Lock()
+        self.busy = set()
+
+    def take(self, project):
+        """One thing at a time in a folder with an environment. Returns that folder; give it back with `busy.discard`."""
+        home = str(scan.home(project))
+        with self.lock:
+            if home in self.busy:
+                raise RuntimeError("uv is still working on this project")
+            self.busy.add(home)
+        return home
 
     def start(self, arguments, project=None):
-        if project and any(j.project == project and j.code is None for j in self.jobs.values()):
-            raise RuntimeError("uv is still working on this project")
+        home = self.take(project) if project else None
+        try:
+            return self.launch(arguments, project)
+        except BaseException:
+            self.busy.discard(home)
+            raise
+
+    def launch(self, arguments, project, unlock=None):
         job = Job(next(self.numbers), arguments, project)
+        job.unlock = unlock
         self.jobs[job.id] = job
-        threading.Thread(target=job.run, daemon=True).start()
+        threading.Thread(target=self.work, args=(job,), daemon=True).start()
         return job
+
+    def work(self, job):
+        code = 1
+        try:
+            code = job.run()
+        except Exception as error:  # the window waits for the code, so there must always be one
+            job.output += f"{error}\n"
+        finally:
+            self.busy.discard(job.home)
+            job.code = code
 
     def stop(self, number):
         job = self.jobs[number]
@@ -102,14 +144,16 @@ class Jobs:
         job = self.jobs[number]
         if not job.can_undo():
             raise RuntimeError("there is nothing to undo")
-        if snapshot(job.project) != job.after:
-            raise RuntimeError("the project files were changed after this command, so undo would lose those changes")
-        for name, content in job.before.items():
-            path = Path(job.project) / name
-            if content is None:
-                path.unlink(missing_ok=True)
-            else:
-                path.write_bytes(content)
-        job.undone = True
-        frozen = ["--frozen"] if job.before["uv.lock"] is not None else []
-        return self.start(["sync", *frozen], job.project)
+        self.take(job.project)
+        try:
+            if snapshot(job.project) != job.after:
+                raise RuntimeError("the project files were changed after this command, so undo would lose those changes")
+            restore(job.before)
+            job.undone = True
+            lock = Path(job.home) / "uv.lock"
+            if job.before[lock] is None:  # sync writes a uv.lock, but there was none
+                return self.launch(["sync"], job.project, unlock=lock)
+            return self.launch(["sync", "--frozen"], job.project)
+        except BaseException:
+            self.busy.discard(job.home)
+            raise

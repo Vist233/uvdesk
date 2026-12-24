@@ -1,5 +1,6 @@
 """Reads projects and environments from disk. Nothing here changes a file or starts uv."""
 
+import glob
 import os
 import re
 import tomllib
@@ -24,6 +25,37 @@ def read_toml(path):
         return {}
 
 
+def read_project(folder):
+    """The pyproject.toml of a folder, and in words what is wrong with it."""
+    try:
+        data = tomllib.loads((Path(folder) / "pyproject.toml").read_text(encoding="utf-8"))
+        normal(data.get("project", {}).get("name", ""))
+        direct_dependencies(data)
+        return data, ""
+    except FileNotFoundError:
+        return {}, ""
+    except (OSError, ValueError) as error:
+        return {}, f"pyproject.toml: {error}"
+    except (TypeError, AttributeError):
+        return {}, "pyproject.toml: a value has the wrong type"
+
+
+def home(project):
+    """The folder with the project's uv.lock and .venv: its workspace, or the project itself."""
+    project = Path(project)
+    for folder in (project, *project.parents):
+        try:
+            workspace = read_toml(folder / "pyproject.toml").get("tool", {}).get("uv", {}).get("workspace")
+            if workspace is None:
+                continue
+            members, others = ({os.path.normpath(folder / found) for pattern in workspace.get(key, [])
+                                for found in glob.glob(pattern, root_dir=folder, recursive=True)} for key in ("members", "exclude"))
+        except (TypeError, AttributeError):
+            continue
+        return folder if folder == project or str(project) in members - others else project
+    return project
+
+
 def find_projects(folder, max_depth=MAX_DEPTH):
     """Folders below `folder` that hold a pyproject.toml with a project in it, or an environment."""
     found = []
@@ -35,7 +67,7 @@ def find_projects(folder, max_depth=MAX_DEPTH):
         except OSError:
             continue
         names = {e.name for e in entries}
-        if ".venv" in names or "uv.lock" in names or ("pyproject.toml" in names and "project" in read_toml(here / "pyproject.toml")):
+        if ".venv" in names or "uv.lock" in names or ("pyproject.toml" in names and is_project(here)):
             found.append(here)
         if depth >= max_depth:
             continue
@@ -48,6 +80,11 @@ def find_projects(folder, max_depth=MAX_DEPTH):
             except OSError:
                 continue
     return sorted(found)
+
+
+def is_project(folder):
+    data, problem = read_project(folder)
+    return "project" in data or bool(problem)
 
 
 def folder_size(path):
@@ -114,11 +151,38 @@ REQUIREMENT = re.compile(r"\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(\[[^\]]*\])?\s*([^
 
 
 def requirement(text):
-    """Splits 'httpx[http2]>=0.27; python_version>"3.8"' into name, extras and version range."""
+    """Splits 'httpx[http2]>=0.27; python_version>"3.8"' into name, extras, version range and marker."""
     match = REQUIREMENT.match(text)
     if not match:
         return None
-    return {"name": match[1], "extras": match[2] or "", "range": match[3].strip(), "text": text}
+    return {"name": match[1], "extras": match[2] or "", "range": match[3].strip(), "marker": text[match.end():].lstrip("; ")}
+
+
+def allows(limit, version):
+    """False when a version range such as '>=2,<3' shuts this version out. Lower limits do not matter for a newer version."""
+    def numbers(text):
+        epoch, _, rest = text.rpartition("!")
+        found = re.match(r"[0-9]+(\.[0-9]+)*", rest)
+        return [int(epoch or 0), *map(int, found[0].split("."))] if found else [0]
+
+    if limit.startswith("@"):
+        return True
+    for sign, bound in re.findall(r"(===|==|~=|<=|<)\s*v?([^\s,;)]+)", limit):
+        have, wanted = numbers(version), numbers(bound)
+        prefix = wanted[:-1] if sign == "~=" else wanted
+        size = max(len(have), len(wanted))
+        have, wanted = have + [0] * (size - len(have)), wanted + [0] * (size - len(wanted))
+        if sign == "~=" or bound.endswith(".*"):
+            good = have[:len(prefix)] == prefix
+        elif sign == "<":
+            good = have < wanted
+        elif sign == "<=":
+            good = have <= wanted
+        else:
+            good = have == wanted and ("post" in version) == ("post" in bound)
+        if not good:
+            return False
+    return True
 
 
 def direct_dependencies(pyproject):
@@ -163,12 +227,42 @@ def lock_packages(lock):
     return result
 
 
+def loose(own, pyproject, lock, have):
+    """Installed packages that a plain `uv sync` takes away: installed by hand, or for an extra or a group that is not installed by default."""
+    locked = {}
+    for package in lock.get("package", []):
+        locked.setdefault(normal(package["name"]), []).append(package)
+    default = pyproject.get("tool", {}).get("uv", {}).get("default-groups", ["dev"])
+    wanted = [] if lock else direct_dependencies(pyproject)
+    for package in locked.get(own, []):
+        wanted += package.get("dependencies", [])
+        for group, needs in package.get("dev-dependencies", {}).items():
+            if default == "all" or normal(group) in map(normal, default):
+                wanted += needs
+    kept, own_extras = {own, "pip", "setuptools", "wheel"}, set()
+    while wanted:
+        need = wanted.pop()
+        name = normal(need["name"])
+        if name == own:  # a group can ask for an extra of its own project
+            extras = set(need.get("extra", [])) - own_extras
+            own_extras |= extras
+        elif name in kept:
+            continue
+        kept.add(name)
+        for package in locked.get(name, []):
+            for extra, needs in package.get("optional-dependencies", {}).items():
+                if name != own or extra in extras:
+                    wanted += needs
+            wanted += package.get("dependencies", []) if name != own else []
+    return sorted(package["name"] for name, package in have.items() if name not in kept)
+
+
 def summary(project):
     """One line for the project list. Fast: no sizes."""
     project = Path(project)
-    pyproject = read_toml(project / "pyproject.toml")
+    pyproject, problem = read_project(project)
     info = pyproject.get("project", {})
-    venv = environment(project)
+    venv = environment(home(project))
     return {
         "path": str(project),
         "name": info.get("name") or project.name,
@@ -176,7 +270,8 @@ def summary(project):
         "requires": info.get("requires-python", ""),
         "direct": len(direct_dependencies(pyproject)),
         "managed": bool(info),
-        "locked": (project / "uv.lock").is_file(),
+        "problem": problem,
+        "locked": (home(project) / "uv.lock").is_file(),
         "python": venv["python"] if venv else "",
         "environment": bool(venv),
     }
@@ -184,13 +279,17 @@ def summary(project):
 
 def details(project):
     project = Path(project)
-    pyproject = read_toml(project / "pyproject.toml")
-    have = installed(project)
+    pyproject, _ = read_project(project)
+    have = installed(home(project))
+    lock = read_toml(home(project) / "uv.lock")
     packages = {}
-    for package in lock_packages(read_toml(project / "uv.lock")):
+    for package in lock_packages(lock):
+        key = normal(package["name"])
         if package["source"] in ("editable", "virtual", "directory"):
             continue
-        packages[normal(package["name"])] = {**package, "installed": "", "size": 0}
+        if key in packages and package["version"] != have.get(key, {}).get("version"):
+            continue  # one name can have several versions, for different systems; the installed one counts
+        packages[key] = {**package, "installed": "", "size": 0}
     for key, package in have.items():
         entry = packages.setdefault(key, {"name": package["name"], "version": package["version"], "source": "environment", "needs": []})
         entry.update(installed=package["version"], size=package["size"])
@@ -201,5 +300,5 @@ def details(project):
         "description": pyproject.get("project", {}).get("description", ""),
         "dependencies": direct_dependencies(pyproject),
         "packages": sorted(packages.values(), key=lambda p: normal(p["name"])),
-        "scripts": sorted(pyproject.get("project", {}).get("scripts", {})),
+        "loose": loose(own, pyproject, lock, have),
     }

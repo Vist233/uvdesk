@@ -47,6 +47,7 @@ main { overflow: auto; padding: 24px 30px 40px; min-width: 0; }
 .top { display: flex; gap: 10px; align-items: flex-start; flex-wrap: wrap; margin-bottom: 16px; }
 .top > div:first-child { flex: 1; min-width: 240px; }
 .facts { display: flex; gap: 6px 18px; flex-wrap: wrap; color: var(--soft); margin-top: 5px; }
+main code { overflow-wrap: anywhere; }
 .card { background: var(--panel); border: 1px solid var(--line); border-radius: 11px; margin-bottom: 16px; }
 .card > header { display: flex; align-items: center; gap: 10px; padding: 11px 15px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
 .card > header:last-child { border-bottom: 0; }

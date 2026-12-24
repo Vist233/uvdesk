@@ -2,6 +2,7 @@ import { t, isChinese, switchLanguage } from "./text.js";
 import { treemap } from "./treemap.js";
 
 const $ = (id) => document.getElementById(id);
+addEventListener("hashchange", () => location.reload()); // the address of a new start, opened in the old tab
 if (location.hash.length > 1) { sessionStorage.token = location.hash.slice(1); history.replaceState(null, "", "/"); }
 
 // Builds an element. Text always goes in as text, never as HTML.
@@ -20,7 +21,7 @@ async function ask(name, values = {}, method = "GET") {
   const get = method === "GET";
   const response = await fetch(`/api/${name}${get ? "?" + new URLSearchParams(values) : ""}`, {
     method, headers: { "X-Token": sessionStorage.token || "" }, body: get ? undefined : JSON.stringify(values),
-  });
+  }).catch(() => { throw new Error(t("stopped")); });
   const answer = await response.json();
   if (!response.ok) throw new Error(answer.error);
   return answer;
@@ -45,11 +46,22 @@ const failure = (error) => el("div", { className: "card" }, el("div", { classNam
 let watched = 0;
 async function run(action, values = {}) {
   $("dialog").close();
-  try { await follow(await send("run", { action, ...values })); } catch (error) { showOutput({ command: action, output: error.message, code: 1 }); }
+  try { return await follow(await send("run", { action, ...values })); } catch (error) { refused(action, error); }
+}
+// A command that could not start must not cover the one that is running.
+function refused(command, error) {
+  if (document.body.classList.contains("busy") && error.message !== t("stopped")) dialog(el("p", { className: "bad" }, error.message), el("div", { className: "row" }, el("button", { onclick: () => $("dialog").close() }, t("close"))));
+  else showOutput({ command, output: error.message, code: 1 });
+}
+// `uv sync` takes away what a project does not ask for. Say so first.
+async function careful(path, action) {
+  let loose = [];
+  try { ({ loose } = await ask("project", { path })); } catch { /* the command itself will show what is wrong */ }
+  if (loose.length) confirmThen(t("alsoRemoves"), `${t("alsoRemovesText")} ${loose.join(", ")}`, t("goOn"), action); else action();
 }
 function showOutput(job) {
   const running = job.code === null;
-  $("console").hidden = false;
+  if (!running) $("console").hidden = false; // while it runs, it stays closed when the user closed it
   $("console-state").replaceChildren(running ? spinner() : job.code ? `✕ ${t("failed")}` : `✓ ${t("done")}`);
   $("console-command").textContent = `$ ${job.command}`;
   $("console-undo").hidden = running || !job.undo; $("console-undo").textContent = t("undo");
@@ -59,15 +71,17 @@ function showOutput(job) {
 }
 async function follow(job) {
   watched = job.id;
-  $("console-undo").onclick = async () => { try { await follow(await send("undo", { id: job.id })); } catch (error) { showOutput({ ...job, output: error.message, code: 1, undo: false }); } };
-  $("console-stop").onclick = () => send("stop", { id: job.id });
+  $("console").hidden = false;
+  $("console-undo").onclick = () => careful(job.project, async () => { try { await follow(await send("undo", { id: job.id })); } catch (error) { refused(job.command, error); } });
+  $("console-stop").onclick = () => send("stop", { id: job.id }).catch((error) => refused(job.command, error));
   while (true) {
     if (watched === job.id) showOutput(job);
     if (job.code !== null) break;
     await new Promise((resolve) => setTimeout(resolve, 250));
     job = await ask("job", { id: job.id });
   }
-  if (watched === job.id) await reload();
+  await reload();
+  return job;
 }
 
 // Dialogs
@@ -81,7 +95,7 @@ function confirmThen(title, text, label, action) {
 function foldersDialog(message = "") {
   const input = el("input", { placeholder: t("folderHint"), style: "flex:1" });
   const change = async (name, folder) => {
-    try { view.folders = await send(name, { folder }); foldersDialog(); await loadProjects(); } catch (error) { foldersDialog(error.message); }
+    try { view.folders = await send(name, { folder }); foldersDialog(); await reload(); } catch (error) { foldersDialog(error.message); }
   };
   dialog(el("h2", {}, t("folders")), el("p", { className: "soft" }, t("folderText")),
     el("ul", {}, view.folders.map((f) => el("li", {}, el("code", { style: "flex:1" }, f), el("button", { onclick: () => change("remove-folder", f) }, t("remove"))))),
@@ -116,16 +130,18 @@ async function packageDialog(p) {
   if (!info) { more.replaceChildren(el("p", { className: "soft" }, t("notFound"))); return; }
   const choice = el("select", {}, info.versions.map((v) => el("option", { value: v.version, selected: v.version === p.version }, `${v.version}  (${v.date})`)));
   more.replaceChildren(el("p", {}, info.summary), el("p", { className: "soft" }, [`${t("latest")} ${info.version}`, info.license, info.requires && `Python ${info.requires}`].filter(Boolean).join(" · ")),
-    ...(own.length && view.details.managed ? [el("div", { className: "add", style: "margin-top:12px" }, el("span", { style: "align-self:center" }, t("versions")), choice,
+    ...(own.length && !own[0].marker && view.details.managed ? [el("div", { className: "add", style: "margin-top:12px" }, el("span", { style: "align-self:center" }, t("versions")), choice,
       el("button", { onclick: () => run("add", { path: view.path, where: own[0].where, packages: [`${own[0].name}${own[0].extras}==${choice.value}`] }) }, t("use")))] : []));
 }
 
 // Project page
 
+const shut = (dep, latest) => latest?.held.includes(dep.range); // the project's own limit keeps the new version out
 const placeName = (where) => where.startsWith("group:") ? `${t("group")} ${where.slice(6)}` : where.startsWith("extra:") ? `${t("extra")} ${where.slice(6)}` : "";
 
 function addCard() {
-  const places = [...new Set(["", "group:dev", ...view.details.dependencies.map((d) => d.where)])];
+  const places = [...new Set(["", "group:dev", ...view.details.dependencies.map((d) => d.where)])], key = [isChinese(), view.path, ...places].join("\n");
+  if (view.addCard?.key === key) return view.addCard.node; // drawn again: keep what the user typed and chose
   const input = el("input", { id: "add-name", placeholder: t("packageHint"), ariaLabel: t("addPackage"), autocomplete: "off", spellcheck: false });
   const where = el("select", { ariaLabel: t("group") }, places.map((p) => el("option", { value: p }, placeName(p) || t("normalPlace"))));
   const found = el("div");
@@ -143,11 +159,16 @@ function addCard() {
         : el("span", { className: "warn" }, t("notFound"))));
     }, 350);
   });
-  return el("section", { className: "card" }, el("form", { className: "body", onsubmit: (e) => {
+  const node = el("section", { className: "card" }, el("form", { className: "body", onsubmit: async (e) => {
     e.preventDefault();
+    const typed = input.value;
     const packages = input.value.trim().split(/\s+(?=[A-Za-z])/).filter(Boolean);
-    if (packages.length) run("add", { path: view.path, where: where.value, packages });
+    if (!packages.length) return;
+    const job = await run("add", { path: view.path, where: where.value, packages });
+    if (job?.code === 0 && input.value === typed) { input.value = ""; found.replaceChildren(); }
   } }, el("div", { className: "add" }, input, where, el("button", { className: "main" }, t("add"))), found));
+  view.addCard = { key, node };
+  return node;
 }
 
 function sizeCard() {
@@ -184,15 +205,15 @@ function packagesCard() {
   const holes = (p) => (view.holes || []).filter((h) => h.name === normal(p.name));
   const versionCell = (p, dep) => {
     const latest = newer(p), found = holes(p);
-    return el("td", {}, p.version || "–", latest ? el("span", { className: "new" }, ` → ${latest}`) : null, !p.installed && d.environment ? el("span", { className: "tag" }, t("notInstalled")) : null,
+    return el("td", {}, p.version || "–", latest ? el("span", { className: "new" }, ` → ${latest.latest}`) : null, !p.installed && d.environment ? el("span", { className: "tag" }, t("notInstalled")) : null,
       found.length ? el("div", { className: "bad", title: found.map((h) => `${h.id} ${h.summary}`).join("\n") }, `⚠ ${found.length} ${t("holes")}`, holeFix(found)) : null,
-      latest && dep?.range && /<|==|~=/.test(dep.range) ? el("div", { className: "warn" }, `${t("held")} ${dep.range}`) : null);
+      dep && shut(dep, latest) ? el("div", { className: "warn" }, `${t("held")} ${dep.range}`) : null);
   };
   const actions = (p, dep) => {
-    const latest = newer(p), capped = dep?.range && /<|==|~=/.test(dep.range), buttons = [];
-    if (latest && capped) buttons.push(el("button", { onclick: () => run("add", { path: view.path, where: dep.where, packages: [`${dep.name}${dep.extras}>=${latest}`] }) }, t("raise")));
-    else if (latest) buttons.push(el("button", { onclick: () => run("upgrade", { path: view.path, name: p.name }) }, t("upgrade")));
-    if (dep) buttons.push(" ", el("button", { className: "danger", onclick: () => run("remove", { path: view.path, where: dep.where, name: dep.name }) }, t("remove")));
+    const latest = newer(p), buttons = [];
+    if (dep && shut(dep, latest)) dep.marker || buttons.push(el("button", { onclick: () => run("add", { path: view.path, where: dep.where, packages: [`${dep.name}${dep.extras}>=${latest.latest}`] }) }, t("raise")));
+    else if (latest) buttons.push(el("button", { onclick: () => careful(d.path, () => run("upgrade", { path: d.path, name: p.name })) }, t("upgrade")));
+    if (dep) buttons.push(" ", el("button", { className: "danger", onclick: () => careful(d.path, () => run("remove", { path: d.path, where: dep.where, name: dep.name })) }, t("remove")));
     return el("td", { className: "actions" }, d.managed ? buttons : null);
   };
   const body = shown.flatMap(({ p, deps }) => (deps.length ? deps : [null]).map((dep) => el("tr", {},
@@ -200,10 +221,10 @@ function packagesCard() {
     versionCell(p, dep), el("td", { className: "mono soft" }, dep ? dep.range : ""), el("td", { className: "number" }, p.size ? bytes(p.size) : ""), actions(p, dep))));
   const count = (kind) => rows.filter(kinds[kind]).length;
   return el("section", { className: "card" }, el("header", {}, el("div", { className: "switch" }, ["all", "direct", "brought", "outdated"].map((kind) =>
-    el("button", { ariaPressed: String(view.only === kind), onclick: () => { view.only = kind; drawProject(); } }, `${t(kind)} `, kind === "outdated" && view.outdated === null ? spinner() : String(count(kind))))),
-  el("span", { className: "space" }), d.managed && count("outdated") ? el("button", { onclick: () => run("upgrade-all", { path: view.path }) }, t("upgradeAll")) : null),
+    el("button", { ariaPressed: String(view.only === kind), onclick: () => { view.only = kind; drawProject(); } }, `${t(kind)} `, kind !== "outdated" || view.outdated ? String(count(kind)) : view.outdated === null ? spinner() : "–"))),
+  el("span", { className: "space" }), d.managed && count("outdated") ? el("button", { onclick: () => careful(d.path, () => run("upgrade-all", { path: d.path })) }, t("upgradeAll")) : null),
   body.length ? el("div", { className: "scroll" }, el("table", {}, el("thead", {}, el("tr", {}, el("th", {}, t("package")), el("th", {}, t("version")), el("th", {}, t("range")), el("th", { className: "number" }, t("size")), el("th"))), el("tbody", {}, body)))
-    : el("div", { className: "empty" }, view.only === "outdated" ? t("upToDate") : t("none")));
+    : el("div", { className: "empty" }, view.only === "outdated" && view.outdated ? t("upToDate") : t("none")));
 }
 const newest = (versions) => versions.sort((a, b) => a.localeCompare(b, "en", { numeric: true })).at(-1);
 // One version that closes every hole, or nothing when a hole has no fix yet.
@@ -213,15 +234,17 @@ function holeFix(found) {
 }
 
 function drawProject() {
-  const d = view.details, checked = view.holes !== null;
+  const d = view.details, checked = view.holes !== null, focused = document.activeElement?.id === "add-name";
+  $("tip").hidden = true;
   const check = el("button", { disabled: view.checking || !d.locked, onclick: securityCheck }, view.checking ? t("checking") : t("check"));
   $("main").replaceChildren(el("div", { className: "top" },
     el("div", {}, el("h1", {}, d.name), d.description ? el("p", {}, d.description) : null, el("div", { className: "facts" }, d.version ? el("span", {}, `v${d.version}`) : null,
       el("span", {}, d.python ? `Python ${d.python}` : t("noEnvironment")), d.requires ? el("span", {}, `requires-python ${d.requires}`) : null, el("code", {}, d.path),
       checked ? el("span", { className: view.holes.length ? "bad" : "new" }, view.holes.length ? `⚠ ${view.holes.length} ${t("holes")}` : `✓ ${t("safe")}`) : null)),
-    d.managed ? [check, el("button", { className: d.environment ? "" : "main", title: t("syncHint"), onclick: () => run("sync", { path: view.path }) }, t("sync"))] : null),
-  ...[!d.managed ? el("p", { className: "card body warn", style: "padding:11px 15px" }, t("notManaged")) : !d.locked ? el("p", { className: "card body warn", style: "padding:11px 15px" }, t("noLock")) : null,
+    d.managed ? [check, el("button", { className: d.environment ? "" : "main", title: t("syncHint"), onclick: () => careful(d.path, () => run("sync", { path: d.path })) }, t("sync"))] : null),
+  ...[d.problem ? failure({ message: d.problem }) : !d.managed ? el("p", { className: "card body warn", style: "padding:11px 15px" }, t("notManaged")) : !d.locked ? el("p", { className: "card body warn", style: "padding:11px 15px" }, t("noLock")) : null,
     view.problem ? failure(view.problem) : null, d.managed ? addCard() : null, sizeCard(), packagesCard()].filter(Boolean));
+  if (focused) $("add-name")?.focus();
 }
 
 async function securityCheck() {
@@ -240,14 +263,11 @@ async function openProject(path) {
   try { view.details = await ask("project", { path }); } catch (error) { if (mine === visit) $("main").replaceChildren(failure(error)); return; }
   if (mine !== visit) return;
   drawProject();
-  let outdated = {}, problem = null;
+  let outdated = false, problem = null; // false: not known
   if (view.details.locked) try { outdated = await ask("outdated", { path }); } catch (error) { problem = error; }
   if (mine !== visit) return;
-  const typed = $("add-name")?.value, focused = document.activeElement?.id === "add-name";
   Object.assign(view, { outdated, problem });
   drawProject();
-  if (typed) { $("add-name").value = typed; $("add-name").dispatchEvent(new Event("input")); }
-  if (focused) $("add-name").focus();
 }
 
 // The other pages
@@ -264,7 +284,7 @@ function toolsPage(tools) {
     el("section", { className: "card" }, tools.length ? table([t("package"), t("version"), t("commands"), ""], tools.map((x) => el("tr", {}, el("td", {}, el("b", {}, x.name)),
       el("td", {}, x.version, x.latest ? el("span", { className: "new" }, ` → ${x.latest}`) : null), el("td", { className: "mono soft" }, x.commands.join(", ")),
       el("td", { className: "actions" }, x.latest ? el("button", { onclick: () => run("tool-upgrade", { name: x.name }) }, t("upgrade")) : null, " ",
-        el("button", { className: "danger", onclick: () => run("tool-uninstall", { name: x.name }) }, t("uninstall")))))) : el("div", { className: "empty" }, t("noTools")))];
+        el("button", { className: "danger", onclick: () => confirmThen(`${t("confirmUninstall")} ${x.name}`, x.commands.join(", "), t("uninstall"), () => run("tool-uninstall", { name: x.name })) }, t("uninstall")))))) : el("div", { className: "empty" }, t("noTools")))];
 }
 
 function pythonsPage({ installed, available }) {
@@ -316,9 +336,17 @@ function drawSide() {
       el("small", {}, [p.python ? `Python ${p.python}` : t("noEnvironment"), `${p.direct} ${t("packages")}`].join(" · ")))) : [el("div", { className: "empty" }, t("noProjects"))]));
 }
 async function loadProjects() { view.projects = await ask("projects"); drawSide(); }
+async function firstPage() {
+  if (view.projects.length) return openProject(view.projects[0].path);
+  visit++;
+  Object.assign(view, { page: "", path: "" });
+  drawSide();
+  $("main").replaceChildren(el("div", { className: "empty" }, t("noProjects"), el("p", {}, el("button", { className: "main", onclick: () => foldersDialog() }, t("addFolder")))));
+}
 async function reload() {
-  await loadProjects();
-  if (view.page === "project") await openProject(view.path); else if (view.page) await openPage(view.page);
+  drawSide();
+  try { await loadProjects(); } catch (error) { $("main").replaceChildren(failure(error)); return; }
+  if (view.projects.some((p) => p.path === view.path)) await openProject(view.path); else if (view.page in pages) await openPage(view.page); else await firstPage();
 }
 
 document.documentElement.dataset.theme = localStorage.theme || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
@@ -333,5 +361,5 @@ try {
   const state = await ask("state");
   view.folders = state.folders; $("uv-version").textContent = `uv ${state.uv}`;
   await loadProjects();
-  if (view.projects.length) await openProject(view.projects[0].path); else $("main").replaceChildren(el("div", { className: "empty" }, t("noProjects"), el("p", {}, el("button", { className: "main", onclick: () => foldersDialog() }, t("addFolder")))));
-} catch (error) { $("main").replaceChildren(failure(error)); }
+  await firstPage();
+} catch (error) { $("projects").replaceChildren(); $("main").replaceChildren(failure(error)); }

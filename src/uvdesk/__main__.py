@@ -1,9 +1,9 @@
 """uvdesk [FOLDER ...]: starts the interface and opens it in the browser."""
 
 import argparse
-import json
 import os
 import sys
+import threading
 import webbrowser
 from pathlib import Path
 
@@ -16,14 +16,6 @@ def config_file():
     else:
         base = os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
     return Path(base) / "uvdesk" / "config.json"
-
-
-def saved_folders(config):
-    try:
-        folders = json.loads(config.read_text(encoding="utf-8"))["folders"]
-    except (OSError, ValueError, KeyError, TypeError):
-        return []
-    return [f for f in folders if isinstance(f, str) and Path(f).is_dir()]
 
 
 def main():
@@ -43,11 +35,14 @@ def main():
         sys.exit(str(error))
 
     config = config_file()
-    folders = [str(f.resolve()) for f in options.folder] or saved_folders(config) or [str(Path.cwd())]
-    running, address = server.create(folders, config, options.port)
+    folders = [str(f.resolve()) for f in options.folder] or [f for f in server.saved_folders(config) if Path(f).is_dir()] or [str(Path.cwd())]
+    try:
+        running, address = server.create(folders, config, options.port)
+    except (OSError, OverflowError) as error:
+        sys.exit(f"uvdesk cannot use port {options.port}: {error}")
     print(f"uvdesk is running at {address}\nStop it with Ctrl+C.", flush=True)
     if not options.no_browser:
-        webbrowser.open(address)
+        threading.Thread(target=webbrowser.open, args=(address,), daemon=True).start()  # some browsers block until they are closed
     try:
         running.serve_forever()
     except KeyboardInterrupt:

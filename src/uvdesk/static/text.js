@@ -26,6 +26,9 @@ const words = {
   confirmDelete: ["Delete the environment of", "删除这个项目的环境："], confirmLock: ["Sync brings it back.", "点“同步”就能恢复。"], confirmNoLock: ["This project has no uv.lock, so the exact versions may be lost.", "这个项目没有 uv.lock，具体版本可能无法恢复。"],
   confirmClean: ["Empty the whole cache? The next installs have to download everything again.", "清空整个缓存？之后安装需要重新下载。"], confirmUninstall: ["Uninstall", "卸载"],
   noLock: ["This project has no uv.lock yet. Sync creates it.", "这个项目还没有 uv.lock，点“同步”即可生成。"], notManaged: ["This folder has an environment but no project in a pyproject.toml, so packages are only shown.", "这个文件夹有虚拟环境，但没有 pyproject.toml 项目，因此只能查看。"],
+  stopped: ["uvdesk does not answer. Was it stopped? Start it again in the terminal.", "uvdesk 没有响应。它是不是已经停止？请在终端里重新启动。"],
+  alsoRemoves: ["This can remove packages", "这会移除一些包"], goOn: ["Continue", "继续"],
+  alsoRemovesText: ["uv removes what a plain sync of the project does not include, for example packages installed by hand, or for an extra or a group:", "uv 会移除普通同步不包含的包，例如手动安装的包，或属于可选依赖、依赖组的包："],
   dark: ["Dark", "深色"], light: ["Light", "浅色"], other: ["中文", "English"], upToDate: ["Everything is up to date", "全部是最新版本"], fixedIn: ["fixed in", "修复于"],
 };
 let language = localStorage.language || (navigator.language.startsWith("zh") ? "zh" : "en");

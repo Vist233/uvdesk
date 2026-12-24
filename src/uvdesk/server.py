@@ -2,6 +2,7 @@
 
 import hmac
 import json
+import os
 import re
 import secrets
 import shutil
@@ -20,6 +21,13 @@ MAX_BODY = 100_000
 OUTDATED = re.compile(r"([A-Za-z0-9][A-Za-z0-9._-]*)(?:\[[^\]]*\])? v(\S+).*?\(latest: v([^)\s]+)\)")
 TOOL = re.compile(r"(\S+) v(\S+)(.*)")
 BRACKET = re.compile(r"\[([^\]]+)\]")
+
+
+def saved_folders(config):
+    try:
+        return [f for f in json.loads(config.read_text(encoding="utf-8"))["folders"] if isinstance(f, str)]
+    except (OSError, ValueError, KeyError, TypeError):
+        return []
 
 
 class App:
@@ -51,24 +59,30 @@ class App:
 
     def outdated(self, values):
         path = self.project(values)
-        frozen = ["--frozen"] if (Path(path) / "uv.lock").is_file() else []
-        text = jobs.query(["tree", "--outdated", "--no-dedupe", *frozen], cwd=path)
-        return {scan.normal(name): latest for name, _, latest in OUTDATED.findall(text)}
+        text = jobs.query(["tree", "--outdated", "--no-dedupe", "--all-groups", "--frozen"], cwd=path)
+        limits = [(scan.normal(d["name"]), d["range"]) for d in scan.direct_dependencies(scan.read_project(path)[0])]
+        return {scan.normal(name): {"latest": latest, "held": [limit for own, limit in limits if own == scan.normal(name) and not scan.allows(limit, latest)]}
+                for name, _, latest in OUTDATED.findall(text)}
 
     def audit(self, values):
         path = self.project(values)
         report = json.loads(jobs.query(["audit", "--frozen", "--output-format", "json"], cwd=path))
-        return [{
-            "name": scan.normal(v["dependency"]["name"]),
-            "id": v.get("display_id") or v.get("id", ""),
-            "aliases": v.get("aliases", []),
-            "summary": v.get("summary") or "",
-            "fixed": v.get("fix_versions") or [],
-        } for v in report.get("vulnerabilities", [])]
+        result, seen = [], set()
+        for v in report.get("vulnerabilities", []):
+            name = scan.normal(v["dependency"]["name"])
+            known = {(name, i) for i in (v.get("id"), *(v.get("aliases") or []))}
+            if not known & seen:  # uv lists one hole once for every database that has it
+                result.append({"name": name, "id": v.get("display_id") or v.get("id", ""), "summary": v.get("summary") or "", "fixed": v.get("fix_versions") or []})
+            seen |= known
+        return result
 
     def tools(self, _):
         result = []
-        for line in jobs.query(["tool", "list", "--outdated"]).splitlines():
+        try:
+            newer = jobs.query(["tool", "list", "--outdated"])
+        except RuntimeError:  # no network: the tools can still be shown
+            newer = ""
+        for line in newer.splitlines():
             match = TOOL.match(line)
             if match and not line.startswith("-"):
                 latest = next((b.removeprefix("latest: ") for b in BRACKET.findall(match[3]) if b.startswith("latest: ")), "")
@@ -88,7 +102,7 @@ class App:
         return list(every.values())
 
     def pythons(self, _):
-        managed = jobs.query(["python", "dir"]).strip()
+        managed = Path(jobs.query(["python", "dir"]).strip()).resolve()
         installed, available, seen = [], [], set()
         for python in json.loads(jobs.query(["python", "list", "--output-format", "json"])):
             entry = {k: python.get(k) for k in ("key", "version", "path", "implementation", "variant")}
@@ -96,7 +110,7 @@ class App:
                 real = str(Path(python["path"]).resolve())
                 if real not in seen:
                     seen.add(real)
-                    installed.append({**entry, "managed": Path(python["path"]).is_relative_to(managed)})
+                    installed.append({**entry, "managed": Path(real).is_relative_to(managed)})
             else:
                 available.append(entry)
         return {"installed": installed, "available": available}
@@ -137,6 +151,9 @@ class App:
 
     def run(self, values):
         arguments, needs_project = commands.build(values.get("action"), values)
+        if arguments[0] == "cache" and STATIC.resolve().is_relative_to(Path(jobs.query(["cache", "dir"]).strip()).resolve()):
+            raise commands.Refused("uvdesk was started with uvx, so it runs from the cache itself and uv would wait for it to end.\n"
+                                   f"Stop uvdesk, then run: uv {' '.join(arguments)}")
         return self.jobs.start(arguments, self.project(values) if needs_project else None).view()
 
     def undo(self, values):
@@ -147,10 +164,15 @@ class App:
         return True
 
     def delete_environment(self, values):
-        venv = Path(self.project(values)) / ".venv"
+        path = self.project(values)
+        venv = Path(path) / ".venv"
         if venv.is_symlink() or not (venv / "pyvenv.cfg").is_file():
             raise commands.Refused("this folder has no environment of its own")
-        shutil.rmtree(venv)
+        home = self.jobs.take(path)
+        try:
+            shutil.rmtree(venv)
+        finally:
+            self.jobs.busy.discard(home)
         return True
 
     def add_folder(self, values):
@@ -160,17 +182,17 @@ class App:
         folder = str(folder.resolve())
         if folder not in self.folders:
             self.folders.append(folder)
-            self.save()
+        self.save([*(f for f in saved_folders(self.config) if f != folder), folder])
         return self.folders
 
     def remove_folder(self, values):
         self.folders = [f for f in self.folders if f != values.get("folder")]
-        self.save()
+        self.save([f for f in saved_folders(self.config) if f != values.get("folder")])
         return self.folders
 
-    def save(self):
+    def save(self, folders):
         self.config.parent.mkdir(parents=True, exist_ok=True)
-        self.config.write_text(json.dumps({"folders": self.folders}, indent=2), encoding="utf-8")
+        self.config.write_text(json.dumps({"folders": folders}, indent=2), encoding="utf-8")
 
 
 GET = {"state": App.state, "projects": App.list_projects, "project": App.details, "outdated": App.outdated, "audit": App.audit,
@@ -222,13 +244,14 @@ class Handler(BaseHTTPRequestHandler):
         if url.path.startswith("/api/"):
             return self.call(GET, url.path[5:], {k: v[0] for k, v in parse_qs(url.query).items()})
         name = url.path.lstrip("/") or "index.html"
-        file = STATIC / name
-        if not self.local() or "/" in name or "\\" in name or not file.is_file():
+        if not self.local() or name not in os.listdir(STATIC):  # never join a name from outside: "C:x" is a path on Windows
             return self.answer(404, {"error": "not found"})
+        file = STATIC / name
         self.answer(200, file.read_bytes(), TYPES.get(file.suffix, "application/octet-stream"))
 
     def do_POST(self):
-        length = int(self.headers.get("Content-Length") or 0)
+        length = self.headers.get("Content-Length") or "0"
+        length = int(length) if length.isdecimal() else MAX_BODY + 1
         if length > MAX_BODY:
             self.close_connection = True
             return self.answer(413, {"error": "too large"})
@@ -243,6 +266,7 @@ class Handler(BaseHTTPRequestHandler):
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
+    allow_reuse_address = os.name != "nt"  # on Windows this would let two programs share one port
 
     def handle_error(self, request, client_address):
         if not isinstance(sys.exc_info()[1], (ConnectionError, TimeoutError)):

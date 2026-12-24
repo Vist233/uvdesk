@@ -2,6 +2,7 @@
 
 import json
 import subprocess
+import sys
 import threading
 import time
 import urllib.error
@@ -37,11 +38,25 @@ class Client:
         return job
 
 
+def slow(monkeypatch, tmp_path):
+    """Replaces `uv sync` by a program that waits until the returned file exists."""
+    go = tmp_path / "go"
+    real = subprocess.Popen
+    code = f"import os,time\nprint('started', flush=True)\nwhile not os.path.exists({str(go)!r}): time.sleep(0.05)"
+
+    class Popen(real):
+        def __init__(self, arguments, *rest, **more):
+            super().__init__([sys.executable, "-c", code] if "sync" in arguments else arguments, *rest, **more)
+
+    monkeypatch.setattr(subprocess, "Popen", Popen)
+    return go
+
+
 @pytest.fixture(scope="session")
 def computer(tmp_path_factory):
     root = tmp_path_factory.mktemp("computer")
     patch = pytest.MonkeyPatch()
-    for name in ("UV_TOOL_DIR", "UV_TOOL_BIN_DIR", "UV_PYTHON_INSTALL_DIR"):
+    for name in ("UV_TOOL_DIR", "UV_TOOL_BIN_DIR", "UV_PYTHON_INSTALL_DIR", "UV_PYTHON_BIN_DIR"):
         patch.setenv(name, str(root / name.lower()))
     yield root
     patch.undo()
@@ -58,7 +73,7 @@ def client(computer, tmp_path):
     running, address = server.create([str(code)], tmp_path / "config" / "config.json")
     threading.Thread(target=running.serve_forever, daemon=True).start()
     client = Client(address)
-    client.address, client.demo = address, demo
+    client.address, client.demo, client.app = address, demo, running.RequestHandlerClass.app
     assert client.call("projects")[0] == 200
     yield client
     running.shutdown()
