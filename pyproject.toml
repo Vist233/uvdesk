@@ -1,6 +1,6 @@
 [project]
 name = "uvdesk"
-version = "0.1.0"
+version = "0.2.0"
 description = "A desktop-style interface for uv: projects, packages, tools, Pythons and disk space in one window"
 readme = "README.md"
 license = "MIT"
