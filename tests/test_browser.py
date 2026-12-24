@@ -3,6 +3,8 @@
 import os
 import re
 import subprocess
+import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -92,6 +94,36 @@ def page(client, browser):
 
 def loaded(page):
     sync_api.expect(page.locator(".switch button", has_text="Outdated")).to_have_text(re.compile(r"Outdated [0-9–]"))
+
+
+def until(true, seconds=30):
+    end = time.time() + seconds
+    while not true():
+        assert time.time() < end, "waited too long"
+        time.sleep(0.1)
+
+
+def finished(page, command, state="✓ Done"):
+    sync_api.expect(page.locator("#console-command")).to_have_text(f"$ {command}")
+    sync_api.expect(page.locator("#console-state")).to_have_text(state)
+
+
+def project(client, page, name, text):
+    """A project next to `demo`, opened in the page."""
+    folder = client.demo.parent / name
+    folder.mkdir()
+    (folder / "pyproject.toml").write_text(text, encoding="utf-8")
+    page.reload()
+    page.locator(f"#projects button[title$='{name}']").click()
+    return folder
+
+
+def minimal(name, more=""):
+    return f'[project]\nname = "{name}"\nversion = "1"\nrequires-python = ">=3.11"\n{more}'
+
+
+def files(folder):
+    return [(folder / name).read_bytes() for name in ("pyproject.toml", "uv.lock")]
 
 
 def row(page, name):
@@ -227,8 +259,9 @@ def test_a_tool_is_only_uninstalled_after_a_question(client, page):
 def test_the_address_of_a_new_start_in_the_old_tab(client, page):
     client.app.token = "new"
     page.goto(client.address.split("#")[0] + "#new")
+    sync_api.expect(page).to_have_url(client.base + "/")  # the page loads itself again
     loaded(page)
-    assert "new" not in page.url and page.locator("h1").inner_text() == "demo"
+    assert page.locator("h1").inner_text() == "demo"
 
 
 def test_fits_a_narrow_window(client, page):
@@ -237,7 +270,8 @@ def test_fits_a_narrow_window(client, page):
         if name:
             page.get_by_role("button", name=name).click()
             page.locator("h1", has_text=name).wait_for()
-        page.wait_for_function("[document.documentElement, document.querySelector('main')].every((e) => e.scrollWidth <= e.clientWidth)", timeout=10_000)  # the map is drawn again a moment later
+        fits = "[document.documentElement, document.querySelector('main')].every((e) => e.scrollWidth <= e.clientWidth)"
+        until(lambda: page.evaluate(fits))  # the map is drawn again a moment later
 
 
 def test_says_so_when_uvdesk_was_stopped(client, browser, tmp_path):
@@ -257,3 +291,234 @@ def test_says_so_when_uvdesk_was_stopped(client, browser, tmp_path):
         sync_api.expect(page.locator("main")).to_contain_text("uvdesk")
     sync_api.expect(page.locator("main")).to_contain_text("没有响应")
     assert problems == []
+
+
+def test_adds_with_extras_and_a_limit_to_a_group(client, page):
+    page.locator("#add-name").fill("httpx[http2]>=0.27,<1 sniffio")
+    page.locator("form select").select_option("group:dev")
+    page.get_by_role("button", name="Add", exact=True).click()
+    finished(page, "uv add --group dev 'httpx[http2]>=0.27,<1' sniffio")
+    sync_api.expect(row(page, "httpx")).to_contain_text("group dev")
+    sync_api.expect(row(page, "h2")).to_be_visible()
+    sync_api.expect(page.locator("#add-name")).to_have_value("")
+    assert "httpx[http2]>=0.27,<1" in (client.demo / "pyproject.toml").read_text().split("[dependency-groups]")[1]
+
+
+def test_a_wrong_name_changes_nothing(client, page):
+    before = files(client.demo)
+    for wrong in ("../x", "--index-url=https://example.org", "rich;", "https://example.org/x.whl"):
+        page.locator("#add-name").fill(wrong)
+        page.locator("#add-name").press("Enter")
+        sync_api.expect(page.locator("#console-output")).to_contain_text(f"not a valid package: '{wrong}'")
+    assert files(client.demo) == before and client.app.jobs.jobs == {}
+
+
+def test_removes_from_the_right_group(client, page):
+    file = client.demo / "pyproject.toml"
+    file.write_text(file.read_text().replace('dependencies = [', 'dependencies = [\n    "iniconfig",', 1))
+    page.reload()
+    loaded(page)
+    page.locator("tbody tr", has_text="iniconfig").filter(has_text="group dev").get_by_role("button", name="Remove").click()
+    finished(page, "uv remove --group dev iniconfig")
+    sync_api.expect(page.locator("tbody tr", has_text="iniconfig")).to_have_count(1)
+    assert '"iniconfig",' in file.read_text()
+
+
+def old_lock(client, page, name):
+    """A project whose limit allows more than its uv.lock has."""
+    folder = project(client, page, name, minimal(name, 'dependencies = ["idna==3.1", "six==1.15.0"]\n'))
+    for arguments in (["sync"], ["lock"]):
+        subprocess.run([jobs.uv_path(), *arguments], cwd=folder, env=jobs.clean_environment(), check=True, capture_output=True)
+        file = folder / "pyproject.toml"
+        file.write_text(file.read_text().replace("==", ">="))
+    page.reload()
+    page.locator(f"#projects button[title$='{name}']").click()
+    sync_api.expect(page.locator("h1")).to_have_text(name)
+    sync_api.expect(row(page, "idna")).to_contain_text("3.1 →")
+    return folder
+
+
+def test_upgrades_only_the_package_that_was_clicked(client, page):
+    old_lock(client, page, "old")
+    row(page, "idna").get_by_role("button", name="Upgrade").click()
+    finished(page, "uv sync --upgrade-package idna")
+    sync_api.expect(row(page, "idna")).not_to_contain_text("→")
+    sync_api.expect(row(page, "six")).to_contain_text("1.15.0 →")
+
+
+def test_upgrades_all_and_takes_it_back(client, page):
+    folder = old_lock(client, page, "old")
+    before = files(folder)
+    page.get_by_role("button", name="Upgrade all").click()
+    finished(page, "uv sync --upgrade")
+    sync_api.expect(page.locator(".switch button", has_text="Outdated")).to_have_text("Outdated 0")
+    assert files(folder) != before
+    page.locator("#console-undo").click()
+    finished(page, "uv sync --frozen")
+    sync_api.expect(row(page, "idna")).to_contain_text("3.1 →")
+    assert files(folder) == before
+
+
+def test_uses_another_version(client, page):
+    page.locator("td .name", has_text="requests").click()
+    page.locator("dialog select").select_option("2.28.2")
+    dialog(page, "Use this version")
+    finished(page, "uv add requests==2.28.2")
+    sync_api.expect(row(page, "requests")).to_contain_text("==2.28.2")
+    assert "requests==2.28.2" in (client.demo / "pyproject.toml").read_text()
+
+
+def test_undo_does_not_lose_what_the_user_wrote_since(client, page):
+    row(page, "rich").get_by_role("button", name="Remove").click()
+    finished(page, "uv remove rich")
+    file = client.demo / "pyproject.toml"
+    file.write_text(file.read_text() + "\n# mine\n")
+    page.locator("#console-undo").click()
+    sync_api.expect(page.locator("#console-output")).to_contain_text("undo would lose those changes")
+    assert "# mine" in file.read_text() and "rich" not in file.read_text()
+
+
+def test_the_first_sync_makes_a_lock_and_undo_takes_it_away(client, page):
+    folder = project(client, page, "fresh", minimal("fresh", 'dependencies = ["six"]\n'))
+    sync_api.expect(page.locator("main")).to_contain_text("no uv.lock yet")
+    sync_api.expect(page.get_by_role("button", name="Security check")).to_be_disabled()
+    page.get_by_role("button", name="Sync", exact=True).click()
+    sync_api.expect(page.locator("#console-undo")).to_be_visible()
+    sync_api.expect(page.get_by_role("button", name="Security check")).to_be_enabled()
+    page.locator("#console-undo").click()
+    sync_api.expect(page.locator("main")).to_contain_text("no uv.lock yet")
+    assert not (folder / "uv.lock").exists()
+
+
+def test_a_deleted_environment_comes_back_with_sync(client, page):
+    before = files(client.demo)
+    page.get_by_role("button", name="Disk space").click()
+    page.get_by_role("button", name="Delete").click()
+    sync_api.expect(page.locator("dialog[open]")).to_contain_text("Sync brings it back")
+    dialog(page, "Cancel")
+    assert (client.demo / ".venv" / "pyvenv.cfg").exists()
+    page.get_by_role("button", name="Delete").click()
+    dialog(page, "Delete")
+    sync_api.expect(page.locator("main")).to_contain_text("Nothing to show")
+    assert not (client.demo / ".venv").exists()
+    page.locator("#projects button").click()
+    sync_api.expect(page.locator(".facts")).to_contain_text("no environment")
+    page.get_by_role("button", name="Sync", exact=True).click()
+    finished(page, "uv sync")
+    sync_api.expect(page.locator(".facts")).to_contain_text("Python 3")
+    assert files(client.demo) == before
+
+
+def test_a_broken_project_says_why_and_the_others_still_work(client, page):
+    project(client, page, "broken", "[project\n")
+    sync_api.expect(page.locator(".card .bad")).to_contain_text("line 1")
+    assert page.get_by_role("button", name="Sync", exact=True).count() == page.locator("#add-name").count() == 0
+    page.locator("#projects button", has_text="demo").click()
+    sync_api.expect(row(page, "requests")).to_be_visible()
+
+
+def test_a_folder_with_only_an_environment_cannot_be_changed(client, page):
+    folder = client.demo.parent / "bare"
+    folder.mkdir()
+    for arguments in (["venv"], ["pip", "install", "six"]):
+        subprocess.run([jobs.uv_path(), *arguments], cwd=folder, env=jobs.clean_environment(), check=True, capture_output=True)
+    (folder / "pyproject.toml").write_text('[dependency-groups]\ndev = ["six"]\n')  # but no project
+    page.reload()
+    page.locator("#projects button", has_text="bare").click()
+    sync_api.expect(page.locator("main")).to_contain_text("packages are only shown")
+    sync_api.expect(row(page, "six")).to_be_visible()
+    assert page.locator("main").get_by_role("button", name=re.compile("^(Sync|Remove|Upgrade|Add)$")).count() == 0
+
+
+def test_a_workspace_member_can_be_changed(client, page):
+    root = project(client, page, "space", minimal("root", '[tool.uv.workspace]\nmembers = ["one"]\n'))
+    (root / "one").mkdir()
+    (root / "one" / "pyproject.toml").write_text(minimal("one"))
+    page.reload()
+    page.locator("#projects button[title$='one']").click()
+    page.locator("#add-name").fill("six")
+    page.locator("#add-name").press("Enter")
+    finished(page, "uv add six")
+    sync_api.expect(row(page, "six")).to_be_visible()
+    assert page.get_by_text("no uv.lock yet").count() == 0 and not (root / "one" / "uv.lock").exists()
+    assert "six" in (root / "one" / "pyproject.toml").read_text() and "six" not in (root / "pyproject.toml").read_text()
+
+
+def test_works_in_a_folder_with_spaces_and_other_letters(client, page):
+    folder = project(client, page, "my project 项目 é", minimal("spaced"))
+    page.locator("#add-name").fill("six")
+    page.locator("#add-name").press("Enter")
+    finished(page, "uv add six")
+    sync_api.expect(row(page, "six")).to_be_visible()
+    assert "six" in (folder / "pyproject.toml").read_text(encoding="utf-8")
+
+
+def test_finds_a_project_with_the_keyboard_only(client, page):
+    project(client, page, "other", minimal("other"))
+    page.locator("#filter").focus()
+    page.keyboard.type("OTH")
+    sync_api.expect(page.locator("#projects button")).to_have_count(1)
+    page.locator("#filter").fill("dem")
+    page.keyboard.press("Tab")
+    page.keyboard.press("Enter")
+    sync_api.expect(page.locator("h1")).to_have_text("demo")
+    page.locator("#filter").fill("")
+    sync_api.expect(page.locator("#projects button")).to_have_count(2)
+
+
+def test_language_and_colours_are_remembered(client, page):
+    page.get_by_role("button", name="中文").click()
+    sync_api.expect(page.get_by_role("button", name="同步", exact=True)).to_be_visible()
+    was = page.locator("html").get_attribute("data-theme")
+    page.locator("#theme").click()
+    page.reload()
+    sync_api.expect(page.get_by_role("button", name="同步", exact=True)).to_be_visible()
+    assert page.locator("html").get_attribute("lang") == "zh" and page.locator("html").get_attribute("data-theme") != was
+
+
+def test_without_the_token_nothing_is_shown(client, browser):
+    page = browser.new_context(locale="en-US").new_page()
+    page.goto(client.base)
+    sync_api.expect(page.locator("main")).to_contain_text("open uvdesk with the address printed in the terminal")
+    assert "demo" not in page.locator("body").inner_text()
+    page.context.close()
+
+
+def hold(monkeypatch, name):
+    """Lets the page wait for the details of one project until the returned event is set."""
+    go, real = threading.Event(), server.GET["project"]
+
+    def details(app, values):
+        if Path(values["path"]).name == name:
+            go.wait(60)
+        return real(app, values)
+
+    monkeypatch.setitem(server.GET, "project", details)
+    return go
+
+
+def test_a_late_answer_does_not_show_another_project(client, page, monkeypatch):
+    """Its buttons would change the wrong project."""
+    project(client, page, "other", minimal("other"))
+    go = hold(monkeypatch, "demo")
+    page.locator("#projects button", has_text="demo").click()
+    page.locator("#projects button", has_text="other").click()
+    sync_api.expect(page.locator("h1")).to_have_text("other")
+    with page.expect_response(lambda r: "/api/project?" in r.url and "demo" in r.url):
+        go.set()
+    page.wait_for_timeout(300)
+    page.locator(".switch button", has_text="Yours").click()  # draws the page again
+    assert page.locator("h1").inner_text() == "other" and row(page, "requests").count() == 0
+
+
+def test_the_last_project_cannot_be_changed_while_the_next_one_loads(client, page, monkeypatch):
+    project(client, page, "other", minimal("other"))
+    page.locator("#projects button", has_text="demo").click()
+    sync_api.expect(row(page, "requests")).to_be_visible()
+    go = hold(monkeypatch, "other")
+    page.locator("#projects button", has_text="other").click()
+    page.wait_for_timeout(300)
+    left = page.locator("main button, main input").count()
+    go.set()
+    sync_api.expect(page.locator("h1")).to_have_text("other")
+    assert left == 0

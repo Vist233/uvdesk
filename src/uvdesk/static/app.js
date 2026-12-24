@@ -257,11 +257,16 @@ async function securityCheck() {
 
 async function openProject(path) {
   const mine = ++visit;
-  if (view.path !== path) Object.assign(view, { only: "all" });
+  if (view.path !== path) { // the last project must not stay there: its buttons would still work
+    view.only = "all";
+    $("main").replaceChildren(el("div", { className: "empty" }, spinner()));
+  }
   Object.assign(view, { page: "project", path, outdated: null, holes: null, checking: false, problem: null });
   drawSide();
-  try { view.details = await ask("project", { path }); } catch (error) { if (mine === visit) $("main").replaceChildren(failure(error)); return; }
-  if (mine !== visit) return;
+  let details;
+  try { details = await ask("project", { path }); } catch (error) { if (mine === visit) $("main").replaceChildren(failure(error)); return; }
+  if (mine !== visit) return; // checked before anything is kept
+  view.details = details;
   drawProject();
   let outdated = false, problem = null; // false: not known
   if (view.details.locked) try { outdated = await ask("outdated", { path }); } catch (error) { problem = error; }

@@ -61,7 +61,12 @@ def test_shows_the_words_of_uv_when_it_fails(client):
 
 
 def test_deletes_only_environments_of_listed_projects(client, tmp_path):
-    assert client.call("delete-environment", {"path": str(tmp_path)})[0] == 400
+    other = tmp_path / "other"
+    (other / ".venv").mkdir(parents=True)
+    (other / ".venv" / "pyvenv.cfg").touch()
+    for path in (other, client.demo / ".." / ".." / "other", tmp_path):
+        assert client.call("delete-environment", {"path": str(path)})[0] == 400
+    assert (other / ".venv" / "pyvenv.cfg").exists()
     assert client.call("disk")[1]["environments"][0]["size"] > 100_000
     assert client.call("delete-environment", {"path": str(client.demo)})[0] == 200
     assert not (client.demo / ".venv").exists() and (client.demo / "uv.lock").exists()
@@ -234,7 +239,8 @@ def test_does_not_delete_through_a_link(client):
         (folder / ".venv").symlink_to(client.demo / ".venv", target_is_directory=True)
     except OSError:
         pytest.skip("this account may not make links")
-    assert client.call("delete-environment", {"path": str(folder)})[0] == 400
+    status, answer = client.call("delete-environment", {"path": str(folder)})
+    assert status == 400 and "no environment of its own" in answer["error"]
     assert (client.demo / ".venv" / "pyvenv.cfg").exists()
 
 
